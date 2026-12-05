@@ -20,7 +20,7 @@ flowchart TD
         direction TB
         V["1. Validate"] --> N["2. Fingerprint + normalize"]
         N --> D{"scraper path only:<br/>duplicate?"}
-        D -->|yes| DROP["dropped"]
+        D -->|yes| DROP["dropped<br/>(counted once, then 'seen')"]
         D -->|no| SD["3. scam_detector<br/>score 0-100"]
         SD --> DEC{"decision"}
     end
@@ -149,7 +149,7 @@ sequenceDiagram
 | `source` | `github` `internshala` `indeed` `naukri` `unstop` `freshersworld` `letsintern` | `ifind` |
 | `moderation.source` | `web_scraping` | `employer` |
 | Enters via | `POST /scrape` (background job) | `POST /process` (synchronous, 1 to 50 items) |
-| Duplicate check | yes: staging, `internships`, `internships.this-platform` | no (employers may repost) |
+| Duplicate check | yes: within the batch, staging, `internships`, `internships.this-platform` | no (employers may repost) |
 | Stored by internScraper | yes, `internships.mod-unvectorised` | no; the verdict is written onto ifind's document while it is `pending_review` |
 | Final home | `internships` | `internships.this-platform` (same document) |
 | Auto-approved is sent to the vectoriser by | internScraper (`script.py` `_trigger_vectorizer`) | internScraper (`pipeline.py` `apply_platform_verdicts`) |

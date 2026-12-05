@@ -57,14 +57,25 @@ The full flow for both paths is drawn in [`docs/pipeline-diagram.md`](docs/pipel
 
 Every run writes one document, updated after each scraper (a crash keeps what finished). Top level:
 `jobId`, `trigger` (`scrape`/`checkpoint`), `status` (`running`/`done`/`failed`), `startedAt`, `finishedAt`,
-`durationSeconds`, `requested` (`{scraper: max}`), `totals`, `error`, `sources[]`.
+`durationSeconds`, `requested` (`{scraper: max}`), `totals`, `error`, `sources[]`, `counting` (version of the
+count definitions, currently `2`; ifind leaves runs without it out of its statistics).
 
 Each `sources[]` entry (one per scraper): `scraped`, `saved`, `duplicate`, `rejected`
-(+ `rejectedMissingFields`, `rejectedBadUrl`), `errors`, `scrapeSeconds`, `pipelineSeconds`, `detectorSeconds`,
+(+ `rejectedMissingFields`, `rejectedBadUrl`), `errors`, `seen`, `scrapeSeconds`, `pipelineSeconds`, `detectorSeconds`,
 `scraperError` / `pipelineError` / `detectorFailed` / `emptyResult` (reliability), `statusCounts`
 (auto_approved / pending_review / auto_rejected), `decisionCounts`, `scoreHistogram` (ten buckets `0-10` … `90-100`),
 `lowConfidence`, `hardDisqualified`, `topTriggeredRules`, `uniqueCompanies`, `stipend` (paid/unpaid/performanceBased),
 `remote`, `noSkills`, `noDeadline`. Averages and rates are not stored; compute them on read.
+
+`scraped = saved + duplicate + rejected + errors + seen`. Scrapers return mostly the same listings every run, so a
+duplicate or invalid listing is counted **once**:
+
+- the stored listing coming back (same apply link, ignoring tracking parameters) is `seen`, never a duplicate;
+- the same company, title and city at **another** apply link is a `duplicate` the first time, then `seen`;
+- an invalid listing (missing fields or bad URL) is `rejected` the first time, then `seen`.
+
+What has been counted is kept in `ifind.scrape.seen` (one hashed key per listing). Emptying that collection makes
+every duplicate and invalid listing count once more. Telegram posts are not recorded there: the bot reports each one.
 
 ## Endpoints
 
@@ -130,15 +141,15 @@ Errors: `400` for an unknown scraper id, a non-positive max, or an entry that is
   "status": "running | done | failed",
   "started_at": "…",
   "finished_at": "… | null",
-  "stats": {"saved": 120, "duplicate": 30, "rejected": 12, "errors": 0},
+  "stats": {"saved": 120, "duplicate": 30, "rejected": 12, "errors": 0, "seen": 840},
   "error": null
 }
 ```
 
 `stats` is updated **live after each scraper finishes** (so you can watch `saved` grow while the job is still
-`running`) and is final when `done`. It also includes `scraped` (items returned by scrapers). Fields: `saved` = inserted into staging, `duplicate` = fingerprint already in
-staging or live, `rejected` = missing name/company/link/summary or non-http link, `errors` = unexpected
-per-item failures. `404` if the job id is unknown.
+`running`) and is final when `done`. It also includes `scraped` (items returned by scrapers). Fields: `saved` = inserted into staging, `duplicate` = an already stored job found at another
+apply link, `rejected` = missing name/company/link/summary or non-http link, `errors` = unexpected
+per-item failures, `seen` = already stored or already counted (see [Run log](#run-log-ifindscraperuns)). `404` if the job id is unknown.
 
 ### `GET /scrape`
 

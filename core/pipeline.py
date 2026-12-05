@@ -20,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Literal, TypedDict, Any, Dict
 
 from pymongo.collection import Collection
+from pymongo.errors import DuplicateKeyError
 
 log = logging.getLogger("pipeline")
 
@@ -129,6 +130,65 @@ class InternshipDict(TypedDict, total=False):
 def generate_fingerprint(company: str, name: str, city: str) -> str:
     raw = f"{company.lower().strip()}:{name.lower().strip()}:{(city or 'remote').lower().strip()}"
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# ─── Repeat sightings ─────────────────────────────────────────────────────────
+#
+# Scrapers run every few hours and hand over mostly the same listings each time. Only the first
+# sighting of a duplicate or invalid listing is counted as such; after that it counts as "seen".
+#   same apply link as the stored listing   -> the same listing again: seen
+#   same fingerprint, different apply link  -> a duplicate, counted once per link
+#   missing fields / bad URL                -> invalid, counted once
+
+SEEN_COLLECTION = "scrape.seen"   # one small document per duplicate or invalid listing already counted
+
+_TRACKING_PARAMS = frozenset({"gclid", "fbclid"})   # plus every utm_*
+
+
+def link_key(link: Optional[str]) -> str:
+    """
+    An apply link reduced to what identifies the listing, so one that comes back with new tracking
+    parameters is still recognised. Used only for comparing: the stored link is left as scraped.
+    """
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    text = (link or "").strip()
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").removeprefix("www.")
+    except ValueError:
+        return text
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return text.lower()
+
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if host == "naukri.com" or host.endswith(".naukri.com"):
+        query = []   # the job id is in the path; the query describes the search that found it
+    elif (host == "indeed.com" or host.endswith(".indeed.com")) and any(k == "jk" for k, _ in query):
+        query = [(k, v) for k, v in query if k == "jk"]
+    else:
+        query = [(k, v) for k, v in query if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS]
+    return urlunsplit(("https", host, parts.path.rstrip("/"), urlencode(sorted(query)), parts.fragment))
+
+
+def _first_sighting(db, kind: str, *identity: str) -> bool:
+    """Record a duplicate or invalid listing. True only the first time (atomic: the identity is the _id)."""
+    key = hashlib.sha256("\n".join((kind, *identity)).encode()).hexdigest()
+    try:
+        db[SEEN_COLLECTION].insert_one({"_id": key, "kind": kind, "firstSeenAt": datetime.now(timezone.utc)})
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+def _count_repeat(fingerprint: str, link: str, stored_links: set, first_time, stats: dict) -> str:
+    """Count a listing whose fingerprint is already taken as "duplicate" or "seen", and return which."""
+    key = link_key(link)
+    outcome = "seen"
+    if key not in stored_links and (first_time is None or first_time("duplicate", fingerprint, key)):
+        outcome = "duplicate"
+    stats[outcome] = stats.get(outcome, 0) + 1
+    return outcome
 
 
 # ─── Deadlines ────────────────────────────────────────────────────────────────
@@ -489,15 +549,30 @@ def _moderation_source(source: str) -> str:
 
 # ─── Pipeline stages (shared by push_to_pipeline and evaluate_internships) ────
 
-def _prepare_candidates(items: list, source: str, is_duplicate, stats: dict, detail: dict, outcomes: dict) -> list:
+def _prepare_candidates(items: list, source: str, stored_links, stats: dict, detail: dict, outcomes: dict,
+                        first_time=None) -> list:
     """
     Stage 1: validate, de-duplicate and normalize raw items into canonical candidate docs.
 
     Each candidate carries `_ix` (its position in `items`) so a result can be matched back to its input.
-    `is_duplicate(fingerprint) -> bool`; None skips de-duplication (employers may repost).
+    `stored_links(fingerprint) -> set of link keys` already stored under it; None skips de-duplication
+    (employers may repost). Items are also de-duplicated against each other within the batch.
+    `first_time(kind, *identity) -> bool` counts each duplicate or invalid listing once (see _first_sighting);
+    None counts every occurrence.
     `outcomes[ix]` records why an item produced no candidate.
     """
     candidates: list[dict] = []
+    accepted: dict[str, str] = {}   # fingerprint -> link key of the candidate taken from this batch
+
+    def reject(ix: int, reason: str, counter: str, link: str, company: str, name: str) -> None:
+        outcome = "rejected"
+        if first_time and not first_time("invalid", source, link_key(link), company.lower(), name.lower()):
+            outcome = "seen"
+            stats["seen"] = stats.get("seen", 0) + 1
+        else:
+            stats["rejected"] += 1
+            detail[counter] += 1
+        outcomes[ix] = {"outcome": outcome, "reason": reason}
 
     for ix, item in enumerate(items):
         try:
@@ -512,27 +587,27 @@ def _prepare_candidates(items: list, source: str, is_duplicate, stats: dict, det
             # ── Basic validation ──────────────────────────────────────────
             if not name or not company or not apply_link or not summary:
                 log.debug("  ⚠  Skipping '%s' — missing required fields", name or "unnamed")
-                stats["rejected"] += 1
-                detail["rejectedMissingFields"] += 1
-                outcomes[ix] = {"outcome": "rejected", "reason": "missing_required_fields"}
+                reject(ix, "missing_required_fields", "rejectedMissingFields", apply_link, company, name)
                 continue
 
             # Telegram posts that are applied for by email carry a mailto: link; every other source needs a URL
             if not (apply_link.startswith("http") or (source == "telegram" and apply_link.startswith("mailto:"))):
                 log.debug("  ⚠  Skipping '%s' — invalid URL: %s", name, apply_link)
-                stats["rejected"] += 1
-                detail["rejectedBadUrl"] += 1
-                outcomes[ix] = {"outcome": "rejected", "reason": "invalid_url"}
+                reject(ix, "invalid_url", "rejectedBadUrl", apply_link, company, name)
                 continue
 
             # ── Deduplication ─────────────────────────────────────────────
             # Fingerprint uses the first address's city (same value the flat `city` field used to hold)
             fingerprint = generate_fingerprint(company, name, (address[0].get("city") if address else None) or city)
-            if is_duplicate and is_duplicate(fingerprint):
-                log.debug("  ⏭  Duplicate: '%s' @ %s", name, company)
-                stats["duplicate"] += 1
-                outcomes[ix] = {"outcome": "duplicate", "reason": "duplicate", "fingerprint": fingerprint}
-                continue
+            if stored_links:
+                taken = stored_links(fingerprint)
+                if fingerprint in accepted:
+                    taken = taken | {accepted[fingerprint]}
+                if taken:
+                    outcome = _count_repeat(fingerprint, apply_link, taken, first_time, stats)
+                    log.debug("  ⏭  %s: '%s' @ %s", outcome.capitalize(), name, company)
+                    outcomes[ix] = {"outcome": outcome, "reason": outcome, "fingerprint": fingerprint}
+                    continue
 
             # ── Normalize sub-fields ──────────────────────────────────────
             stipend  = normalize_stipend(item.get("stipend") or item.get("stipend_text") or "")
@@ -590,6 +665,7 @@ def _prepare_candidates(items: list, source: str, is_duplicate, stats: dict, det
             }
 
             candidates.append(candidate_doc)
+            accepted[fingerprint] = link_key(apply_link)
 
         except Exception as e:
             log.error("  💥 Error processing '%s': %s", item.get("name") or item.get("title", "?"), e)
@@ -737,6 +813,7 @@ def push_to_pipeline(
     source: str,
     col: Collection,
     label: str = "",
+    count_once: bool = True,
 ) -> dict:
     """
     Scraper path. Process raw scraped internships through validation, de-duplication,
@@ -745,14 +822,16 @@ def push_to_pipeline(
 
     `source` is the scraper id (github, internshala, ...), stored on every document.
 
-    Returns stats dict: {saved, duplicate, rejected, errors, detail}
+    Returns stats dict: {saved, duplicate, rejected, errors, seen, detail}. `seen` are listings that
+    were already stored or already counted (see "Repeat sightings"). With count_once=False every
+    occurrence of a duplicate or invalid listing is counted and nothing is recorded in 'scrape.seen'.
     `detail` is the per-batch breakdown stored in `scrape.runs` (see _new_detail).
     """
     _check_source(source)
     if source == "ifind":
         raise ValueError("'ifind' internships live in ifind's own collection and are never staged; use evaluate_internships()")
 
-    stats = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0}
+    stats = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0, "seen": 0}
     detail = stats["detail"] = _new_detail()
     companies: set = set()
     flag_counts: Counter = Counter()
@@ -762,17 +841,19 @@ def push_to_pipeline(
         col = col.database[STAGING_COLLECTION]
     db = col.database
 
-    def is_duplicate(fp: str) -> bool:
+    def stored_links(fp: str) -> set:
         # Approved listings leave staging, so also check the live collection, and employer-posted
         # internships (so a scraped copy of an employer's posting is not listed twice).
-        return bool(
-            col.find_one({"fingerprint": fp}, {"_id": 1})
-            or db[LIVE_COLLECTION].find_one({"fingerprint": fp}, {"_id": 1})
-            or db[PLATFORM_COLLECTION].find_one({"fingerprint": fp}, {"_id": 1})
-        )
+        return {
+            link_key(doc.get("applyLink"))
+            for collection in (col, db[LIVE_COLLECTION], db[PLATFORM_COLLECTION])
+            for doc in collection.find({"fingerprint": fp}, {"applyLink": 1})
+        }
+
+    first_time = (lambda kind, *identity: _first_sighting(db, kind, *identity)) if count_once else None
 
     outcomes: dict = {}
-    valid_candidates = _prepare_candidates(items, source, is_duplicate, stats, detail, outcomes)
+    valid_candidates = _prepare_candidates(items, source, stored_links, stats, detail, outcomes, first_time)
     if not valid_candidates:
         return stats
     detail["validated"] = len(valid_candidates)
@@ -789,6 +870,10 @@ def push_to_pipeline(
             _record_saved(detail, doc, meta, flag_counts, companies)
             log.info("  ✅ [%s] scam_score:%.1f — '%s' @ %s", meta["status"], meta["score"], doc["name"], doc["company"])
             stats["saved"] += 1
+
+        except DuplicateKeyError:
+            # Another run stored this fingerprint after we checked: a repeat, not an error
+            _count_repeat(doc["fingerprint"], doc["applyLink"], stored_links(doc["fingerprint"]), first_time, stats)
 
         except Exception as e:
             log.error("  💥 Error inserting '%s': %s", doc.get("name", "?"), e)
@@ -814,7 +899,7 @@ def evaluate_internships(items: list, source: str = "ifind", with_documents: boo
       document          (only with_documents=True) the normalized internship exactly as the pipeline would store it
     """
     _check_source(source)
-    stats = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0}
+    stats = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0}   # no de-duplication here, so no "seen"
     detail = _new_detail()
     outcomes: dict = {}
 

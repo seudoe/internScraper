@@ -39,6 +39,9 @@ logging.basicConfig(
 log = logging.getLogger("script")
 
 RUNS_COLLECTION = "scrape.runs"
+# How a run's counts are defined, stored on each run. ifind leaves older runs out of its statistics.
+#   2: duplicate and invalid listings are counted once; repeats are "seen"
+COUNTING_VERSION = 2
 
 # ─── Default max per scraper ──────────────────────────────────────────────────
 DEFAULT_MAX = 300
@@ -340,8 +343,8 @@ def _push_batch(items: list, scraper_id: str, col) -> dict:
     log.info("▶ Moderation pipeline: %s (%d items)", scraper_id, len(items))
     stats = push_to_pipeline(items, scraper_id, col, label=scraper_id)
     log.info(
-        "  → saved:%d  dupes:%d  rejected:%d  errors:%d",
-        stats["saved"], stats["duplicate"], stats["rejected"], stats["errors"],
+        "  → saved:%d  dupes:%d  rejected:%d  errors:%d  seen:%d",
+        stats["saved"], stats["duplicate"], stats["rejected"], stats["errors"], stats["seen"],
     )
     return stats
 
@@ -375,6 +378,7 @@ class RunLog:
         try:
             self.id = self.col.insert_one({
                 "jobId": job_id,
+                "counting": COUNTING_VERSION,
                 "trigger": trigger,                    # "scrape" | "checkpoint"
                 "status": "running",
                 "startedAt": datetime.now(timezone.utc),
@@ -437,6 +441,7 @@ def _source_doc(scraper: dict, max_items, started: datetime, scraped: int, scrap
         "duplicate": stats.get("duplicate", 0),
         "rejected": stats.get("rejected", 0),
         "errors": stats.get("errors", 0) + (scraped if pipeline_error else 0),
+        "seen": stats.get("seen", 0),
         **(stats.get("detail") or {}),
     }
 
@@ -465,7 +470,7 @@ def run_streaming(
     log.info("Scrapers: %s\n", ", ".join(s["label"] for s in active))
 
     client, col = _open_staging()
-    totals = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0, "scraped": 0}
+    totals = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0, "seen": 0, "scraped": 0}
     scraped_all: list = []   # kept only as an offline checkpoint for --skip-scrape
     runlog = RunLog(client, "scrape", {s["id"]: (max_values or {}).get(s["id"], DEFAULT_MAX) for s in active}, job_id)
     run_status, run_error = "done", None
@@ -498,7 +503,7 @@ def run_streaming(
             t1 = time.monotonic()
             try:
                 stats = _push_batch(items, scraper["id"], col)
-                for k in ("saved", "duplicate", "rejected", "errors"):
+                for k in ("saved", "duplicate", "rejected", "errors", "seen"):
                     totals[k] += stats[k]
                 if stats["saved"]:
                     _trigger_vectorizer()
@@ -531,7 +536,7 @@ def push_all_to_db(internships: list, job_id: str | None = None) -> dict:
     from collections import defaultdict
 
     client, col = _open_staging()
-    totals = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0}
+    totals = {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0, "seen": 0}
 
     by_scraper: dict[str, list] = defaultdict(list)
     for item in internships:
@@ -584,7 +589,7 @@ def main(
         internships = load_checkpoint()
         if not internships:
             log.warning("No checkpoint found and --skip-scrape was set. Nothing to push.")
-            return {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0}
+            return {"saved": 0, "duplicate": 0, "rejected": 0, "errors": 0, "seen": 0}
         totals = push_all_to_db(internships, job_id=job_id)
     else:
         totals = run_streaming(selected_ids, max_values=max_values, on_progress=on_progress, job_id=job_id)
@@ -592,6 +597,7 @@ def main(
     log.info("\n━━━ Summary ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     log.info("✅ Saved to DB:   %d", totals["saved"])
     log.info("⏭  Duplicates:   %d", totals["duplicate"])
+    log.info("👀 Already seen:  %d", totals["seen"])
     log.info("❌ Rejected:      %d", totals["rejected"])
     log.info("💥 Errors:        %d", totals["errors"])
     log.info("\n🎯 Open the Moderation tab in the dashboard to review.")

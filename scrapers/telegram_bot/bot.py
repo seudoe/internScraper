@@ -136,7 +136,8 @@ def push_item(item: dict) -> Tuple[str, Optional[str], Optional[float]]:
 
     client, col = _open_staging()
     try:
-        stats = push_to_pipeline([item], SOURCE, col, label=SOURCE)
+        # A person posted this and gets told what happened to it, so repeats are reported every time
+        stats = push_to_pipeline([item], SOURCE, col, label=SOURCE, count_once=False)
         if stats["saved"]:
             doc = col.find_one({"source": SOURCE, "applyLink": item["applyLink"], "name": item["name"]},
                                {"moderation": 1}, sort=[("createdAt", -1)])

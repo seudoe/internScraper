@@ -32,7 +32,7 @@ GET /scrape/{job_id}
       "status": "running" | "done" | "failed",
       "started_at": "...",
       "finished_at": "...",
-      "stats": { "saved": N, "duplicate": N, "rejected": N, "errors": N },
+      "stats": { "saved": N, "duplicate": N, "rejected": N, "errors": N, "seen": N },
       "error": "..." | null
     }
 

@@ -290,6 +290,7 @@ Set in the host's environment settings (Catalyst AppSail **Environment Variable*
 | `TELEGRAM_WEBHOOK_SECRET`   | for the Telegram bot              | Any random string. Telegram echoes it in a header; `POST /telegram/webhook` rejects requests without it (503 while unset).                                                                                                                                                                                                                                                                              |
 | `TELEGRAM_ALLOWED_USER_IDS` | for the Telegram bot              | Comma-separated Telegram user ids allowed to submit posts. Everyone else is ignored.                                                                                                                                                                                                                                                                                                                      |
 | `VECTORISER_URL`            | recommended                       | Base URL of the vectoriser service (`tf-idfs+berts/vectoriser`). After a push, `POST {VECTORISER_URL}/vectorize-hnsw` vectorizes and graph-indexes auto-approved listings, and the vectoriser re-runs every student through the graph. `/process` calls `/vectorize-platform` the same way for auto-approved employer posts. Unset → they wait until the vectorizer is triggered some other way. |
+| `PUBLIC_URL` | **required on Catalyst** | This service's own public address (e.g. `https://internscraper.development.catalystappsail.in`). While a scrape job runs, the service requests `PUBLIC_URL/health` every 60 s so the host does not stop it as idle. Unset → no keep-alive (fine on your own machine), and a warning in the log when a job starts. |
 
 ## Run locally
 
@@ -324,6 +325,8 @@ Live at `https://internscraper.development.catalystappsail.in` (Development envi
 1. **Build:** `.github/workflows/docker-hub.yml` builds `Dockerfile.catalyst` (linux/amd64) on every push to `main` and pushes `<DOCKERHUB_USERNAME>/ifind-scraper:latest` and `:<sha>`. Repo secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`.
 2. **Catalyst console:** Serverless, AppSail, Create (or Create Deployment). Deployment type *Docker Image*, registry *Docker Hub* (add the account under Settings, Integrations), image `<user>/ifind-scraper:latest`, port `9000`, memory `2048`, **startup command empty** (the image CMD runs from `/app`), environment variables from `.env`.
 3. **Check:** `GET /health` returns `{"status":"ok"}`. Instances scale to zero, so the first request after idle takes several seconds.
+   **Set `PUBLIC_URL`** to the app's address: `POST /scrape` replies before the scrape runs, so without the keep-alive
+   Catalyst sees an idle instance and can stop it mid-scrape (runs stuck at "timed out or was interrupted").
 4. **Register the Telegram webhook:** `python -m scrapers.telegram_bot.bot set-webhook https://<host>/telegram/webhook`.
 5. Allow `0.0.0.0/0` in MongoDB Atlas Network Access (AppSail has no fixed outbound IP).
 
